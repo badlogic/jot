@@ -62,6 +62,88 @@ function isShareInstance(instance) {
   return Boolean(instance.shareId && !instance.token);
 }
 
+// Like request(), but returns { ok, status, payload } instead of exiting on error,
+// so callers can handle conflicts (409) and retry hints themselves.
+async function requestRaw(instance, method, endpoint, body) {
+  const url = `${instance.baseUrl.replace(/\/$/, "")}${endpoint}`;
+  const options = { method, headers: {} };
+  if (instance.token) options.headers.Authorization = `Bearer ${instance.token}`;
+  if (body !== undefined) {
+    options.headers["Content-Type"] = "application/json";
+    options.body = JSON.stringify(body);
+  }
+  const response = await fetch(url, options);
+  let payload = {};
+  try { payload = await response.json(); } catch { /* non-JSON body */ }
+  return { ok: response.ok, status: response.status, payload };
+}
+
+// Load articulated's IdList from a saved state. Best-effort: returns null if the
+// dependency can't be resolved, so edits degrade to the (still safe) legacy path.
+async function loadIdList(idListState) {
+  try {
+    const mod = await import("articulated");
+    const IdList = mod.IdList ?? mod.default?.IdList ?? mod.default;
+    if (!IdList || typeof IdList.load !== "function") return null;
+    return IdList.load(idListState);
+  } catch {
+    return null;
+  }
+}
+
+// Apply {oldText, newText} edits robustly under concurrent editing.
+//
+// Reads the current collab state first, anchors each edit to the stable element ids
+// of its target span, and sends the base serverCounter. The server then resolves by
+// id (surviving edits elsewhere in the doc) and surfaces a 409 conflict — rather than
+// a blind mis-apply — when the target span itself has changed. Falls back to the plain
+// text path if anchoring isn't possible.
+async function runEdit(instance, collabEndpoint, editEndpoint, edits) {
+  let baseCounter = null;
+  let outgoing = edits;
+
+  const collab = await requestRaw(instance, "GET", collabEndpoint);
+  if (collab.ok && collab.payload && collab.payload.collabState) {
+    baseCounter = typeof collab.payload.serverCounter === "number" ? collab.payload.serverCounter : null;
+    const markdown = typeof collab.payload.markdown === "string" ? collab.payload.markdown : null;
+    const idList = await loadIdList(collab.payload.collabState.idListState);
+    if (markdown !== null && idList) {
+      outgoing = edits.map((e, i) => {
+        const oldText = String(e?.oldText ?? "");
+        if (!oldText) return e;
+        const off = markdown.indexOf(oldText);
+        if (off === -1) return e; // let the server report not-found
+        if (markdown.indexOf(oldText, off + 1) !== -1) {
+          console.error(`Edit ${i}: oldText appears more than once; add surrounding context to disambiguate.`);
+          process.exit(1);
+        }
+        try {
+          return { ...e, anchor: { startId: idList.at(off), endId: idList.at(off + oldText.length - 1) } };
+        } catch {
+          return e;
+        }
+      });
+    }
+  }
+
+  const res = await requestRaw(instance, "POST", editEndpoint, { edits: outgoing, baseCounter });
+  if (res.ok) {
+    console.log(`Saved at ${res.payload.savedAt}`);
+    return;
+  }
+  if (res.status === 409) {
+    console.error("Conflict: the document changed since you read it. Nothing was applied.");
+    for (const c of res.payload.conflicts ?? []) {
+      console.error(`  Edit ${c.index} (${c.reason}): ${JSON.stringify(c.oldText)}`);
+      if (c.current != null) console.error(`    current: ${JSON.stringify(c.current)}`);
+    }
+    console.error("Re-read the note and retry.");
+    process.exit(2);
+  }
+  console.error(`Error ${res.status}: ${res.payload.error || (res.payload.errors || []).join(", ") || "Request failed"}`);
+  process.exit(1);
+}
+
 const args = process.argv.slice(2);
 const command = args[0];
 
@@ -202,8 +284,7 @@ if (isShareInstance(instance)) {
       }
       let edits;
       try { edits = JSON.parse(editsJson); } catch { console.error("Invalid JSON."); process.exit(1); }
-      const payload = await request(instance, "POST", `/api/share/${sid}/edit`, { edits });
-      console.log(`Saved at ${payload.savedAt}`);
+      await runEdit(instance, `/api/share/${sid}/collab`, `/api/share/${sid}/edit`, edits);
       break;
     }
 
@@ -428,8 +509,7 @@ switch (subCommand) {
       process.exit(1);
     }
 
-    const payload = await request(instance, "POST", `/api/notes/${noteId}/edit`, { edits });
-    console.log(`Saved at ${payload.savedAt}`);
+    await runEdit(instance, `/api/notes/${noteId}/collab`, `/api/notes/${noteId}/edit`, edits);
     break;
   }
 

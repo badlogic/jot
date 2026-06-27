@@ -25,6 +25,7 @@ import {
   idBeforeIndex,
   idAtIndex,
 } from "./collab.js";
+import type { ElementId } from "articulated";
 import hljs from "highlight.js";
 import { marked, type Tokens } from "marked";
 import sanitizeHtml from "sanitize-html";
@@ -296,68 +297,116 @@ app.delete("/api/keys/:id", requireOwnerApi, (req, res) => {
   res.json({ ok: true });
 });
 
-app.post("/api/notes/:id/edit", requireOwnerApi, (req, res) => {
-  const note = notes.get(String(req.params.id));
-  if (!note) {
-    res.status(404).json({ ok: false, error: "Note not found." });
-    return;
-  }
+type EditConflict = {
+  index: number;
+  reason: "anchor-deleted" | "anchor-collapsed" | "span-changed" | "stale-base";
+  oldText: string;
+  current: string | null;
+};
 
-  const edits = req.body.edits;
-  if (!Array.isArray(edits) || edits.length === 0) {
-    res.status(400).json({ ok: false, error: "edits must be a non-empty array of {oldText, newText}." });
-    return;
-  }
+type EditResult =
+  | {
+      ok: true;
+      collab: CollabState;
+      markdown: string;
+      senderCounter: number;
+      idListUpdates: ServerMutationMessage["idListUpdates"];
+    }
+  | { ok: false; status: 400 | 409; errors?: string[]; conflicts?: EditConflict[] };
 
+// Resolve a batch of {oldText, newText} edits into CRDT mutations.
+//
+// Two anchoring strategies, chosen per edit:
+//   - If an edit carries `anchor: {startId, endId}` (stable element ids the client
+//     captured when it read the document), the range is resolved by id. This survives
+//     concurrent edits elsewhere in the document and disambiguates repeated text. A
+//     genuine overlap — the anchored ids were deleted, or the spanned text changed —
+//     becomes a conflict instead of a silent mis-apply.
+//   - Otherwise the legacy content-addressed path is used (indexOf; must be unique).
+//     If the caller supplied `baseCounter` and the document has advanced past it, the
+//     edit is reported as a stale-base conflict rather than risking a blind match.
+//
+// The batch is atomic: any conflict or error applies nothing, so the caller can return
+// the current serverCounter and let the client re-read and retry precisely.
+function applyTextEdits(note: NoteRecord, edits: any[], baseCounter: number | null): EditResult {
+  const baseAtStart = note.collab.serverCounter;
   let workingCollab = note.collab;
   let markdown = note.markdown;
   let senderCounter = 0;
   const errors: string[] = [];
+  const conflicts: EditConflict[] = [];
   const idListUpdates: ServerMutationMessage["idListUpdates"] = [];
 
   for (let i = 0; i < edits.length; i++) {
     const edit = edits[i];
     const oldText = String(edit?.oldText || "");
     const newText = String(edit?.newText || "");
+    const anchor = edit?.anchor;
 
     if (!oldText) {
       errors.push(`Edit ${i}: oldText is empty.`);
       continue;
     }
 
-    const firstIndex = markdown.indexOf(oldText);
-    if (firstIndex === -1) {
-      errors.push(`Edit ${i}: oldText not found.`);
-      continue;
-    }
+    let startIndex: number;
+    let endIndex: number;
 
-    const secondIndex = markdown.indexOf(oldText, firstIndex + 1);
-    if (secondIndex !== -1) {
-      errors.push(`Edit ${i}: oldText is ambiguous (found ${countOccurrences(markdown, oldText)} times).`);
-      continue;
+    if (anchor && anchor.startId && anchor.endId) {
+      const startId = anchor.startId as ElementId;
+      const endId = anchor.endId as ElementId;
+      if (!workingCollab.idList.has(startId) || !workingCollab.idList.has(endId)) {
+        conflicts.push({ index: i, reason: "anchor-deleted", oldText, current: null });
+        continue;
+      }
+      startIndex = workingCollab.idList.indexOf(startId, "right");
+      endIndex = workingCollab.idList.indexOf(endId, "left");
+      if (endIndex < startIndex) {
+        conflicts.push({ index: i, reason: "anchor-collapsed", oldText, current: null });
+        continue;
+      }
+      const currentSpan = markdown.slice(startIndex, endIndex + 1);
+      if (currentSpan !== oldText) {
+        conflicts.push({ index: i, reason: "span-changed", oldText, current: currentSpan });
+        continue;
+      }
+    } else {
+      if (baseCounter !== null && baseCounter < baseAtStart) {
+        conflicts.push({ index: i, reason: "stale-base", oldText, current: null });
+        continue;
+      }
+      const firstIndex = markdown.indexOf(oldText);
+      if (firstIndex === -1) {
+        errors.push(`Edit ${i}: oldText not found.`);
+        continue;
+      }
+      const secondIndex = markdown.indexOf(oldText, firstIndex + 1);
+      if (secondIndex !== -1) {
+        errors.push(`Edit ${i}: oldText is ambiguous (found ${countOccurrences(markdown, oldText)} times).`);
+        continue;
+      }
+      startIndex = firstIndex;
+      endIndex = firstIndex + oldText.length - 1;
     }
 
     let nextClientCounter = senderCounter + 1;
     const mutations: ClientMutation[] = [];
 
-    if (oldText.length > 0) {
-      mutations.push({
-        name: "delete",
-        clientCounter: nextClientCounter++,
-        args: {
-          startId: idAtIndex(workingCollab, firstIndex),
-          endId: idAtIndex(workingCollab, firstIndex + oldText.length - 1),
-          contentLength: oldText.length,
-        },
-      });
-    }
+    mutations.push({
+      name: "delete",
+      clientCounter: nextClientCounter++,
+      args: {
+        startId: idAtIndex(workingCollab, startIndex),
+        endId: idAtIndex(workingCollab, endIndex),
+        contentLength: oldText.length,
+      },
+    });
 
     if (newText.length > 0) {
       mutations.push({
         name: "insert",
         clientCounter: nextClientCounter++,
         args: {
-          before: firstIndex > 0 ? idBeforeIndex(workingCollab, firstIndex) : null,
+          before: startIndex > 0 ? idBeforeIndex(workingCollab, startIndex) : null,
           id: { bunchId: crypto.randomUUID(), counter: 0 },
           content: newText,
           isInWord: false,
@@ -372,13 +421,43 @@ app.post("/api/notes/:id/edit", requireOwnerApi, (req, res) => {
     senderCounter = mutations.at(-1)?.clientCounter || senderCounter;
   }
 
+  if (conflicts.length > 0) {
+    return { ok: false, status: 409, conflicts, errors: errors.length ? errors : undefined };
+  }
   if (errors.length > 0) {
-    res.status(400).json({ ok: false, errors });
+    return { ok: false, status: 400, errors };
+  }
+
+  return { ok: true, collab: workingCollab, markdown, senderCounter, idListUpdates };
+}
+
+app.post("/api/notes/:id/edit", requireOwnerApi, (req, res) => {
+  const note = notes.get(String(req.params.id));
+  if (!note) {
+    res.status(404).json({ ok: false, error: "Note not found." });
     return;
   }
 
-  note.collab = workingCollab;
-  note.markdown = markdown;
+  const edits = req.body.edits;
+  if (!Array.isArray(edits) || edits.length === 0) {
+    res.status(400).json({ ok: false, error: "edits must be a non-empty array of {oldText, newText}." });
+    return;
+  }
+
+  const baseCounter = typeof req.body.baseCounter === "number" ? req.body.baseCounter : null;
+  const result = applyTextEdits(note, edits, baseCounter);
+  if (!result.ok) {
+    res.status(result.status).json({
+      ok: false,
+      errors: result.errors,
+      conflicts: result.conflicts,
+      serverCounter: note.collab.serverCounter,
+    });
+    return;
+  }
+
+  note.collab = result.collab;
+  note.markdown = result.markdown;
   note.updatedAt = nowIso();
   const titleChanged = Object.prototype.hasOwnProperty.call(req.body || {}, "title")
     && normalizeTitle(String(req.body.title || note.title)) !== note.title;
@@ -389,19 +468,19 @@ app.post("/api/notes/:id/edit", requireOwnerApi, (req, res) => {
 
   if (titleChanged) {
     broadcastEditorHello(note);
-  } else if (idListUpdates.length > 0) {
+  } else if (result.idListUpdates.length > 0) {
     broadcastEditorMutation(note, {
       type: "mutation",
       senderId: "__api__",
-      senderCounter,
+      senderCounter: result.senderCounter,
       serverCounter: note.collab.serverCounter,
       markdown: note.markdown,
-      idListUpdates,
+      idListUpdates: result.idListUpdates,
     });
   }
   broadcastNoteUpdate(note);
 
-  res.json({ ok: true, savedAt: note.updatedAt });
+  res.json({ ok: true, savedAt: note.updatedAt, serverCounter: note.collab.serverCounter });
 });
 
 app.post("/api/notes/:id/threads", requireOwnerApi, (req, res) => {
@@ -674,6 +753,7 @@ app.get("/api/notes/:id/collab", requireOwnerApi, (req, res) => {
     shareId: note.shareId,
     shareUrl: makeShareUrl(req, note.shareId),
     serverCounter: note.collab.serverCounter,
+    markdown: note.markdown,
     collabState: saveCollabState(note.collab),
   });
 });
@@ -689,6 +769,7 @@ app.get("/api/share/:shareId/collab", (req, res) => {
     shareId: note.shareId,
     shareUrl: makeShareUrl(req, note.shareId),
     serverCounter: note.collab.serverCounter,
+    markdown: note.markdown,
     collabState: saveCollabState(note.collab),
   });
 });
@@ -708,91 +789,35 @@ app.post("/api/share/:shareId/edit", (req, res) => {
     return;
   }
 
-  let workingCollab = note.collab;
-  let markdown = note.markdown;
-  let senderCounter = 0;
-  const errors: string[] = [];
-  const idListUpdates: ServerMutationMessage["idListUpdates"] = [];
-
-  for (let i = 0; i < edits.length; i++) {
-    const edit = edits[i];
-    const oldText = String(edit?.oldText || "");
-    const newText = String(edit?.newText || "");
-
-    if (!oldText) {
-      errors.push(`Edit ${i}: oldText is empty.`);
-      continue;
-    }
-
-    const firstIndex = markdown.indexOf(oldText);
-    if (firstIndex === -1) {
-      errors.push(`Edit ${i}: oldText not found.`);
-      continue;
-    }
-
-    const secondIndex = markdown.indexOf(oldText, firstIndex + 1);
-    if (secondIndex !== -1) {
-      errors.push(`Edit ${i}: oldText is ambiguous (found ${countOccurrences(markdown, oldText)} times).`);
-      continue;
-    }
-
-    let nextClientCounter = senderCounter + 1;
-    const mutations: ClientMutation[] = [];
-
-    if (oldText.length > 0) {
-      mutations.push({
-        name: "delete",
-        clientCounter: nextClientCounter++,
-        args: {
-          startId: idAtIndex(workingCollab, firstIndex),
-          endId: idAtIndex(workingCollab, firstIndex + oldText.length - 1),
-          contentLength: oldText.length,
-        },
-      });
-    }
-
-    if (newText.length > 0) {
-      mutations.push({
-        name: "insert",
-        clientCounter: nextClientCounter++,
-        args: {
-          before: firstIndex > 0 ? idBeforeIndex(workingCollab, firstIndex) : null,
-          id: { bunchId: crypto.randomUUID(), counter: 0 },
-          content: newText,
-          isInWord: false,
-        },
-      });
-    }
-
-    const result = applyClientMutations(workingCollab, mutations);
-    workingCollab = result.state;
-    markdown = result.markdown;
-    idListUpdates.push(...result.idListUpdates);
-    senderCounter = mutations.at(-1)?.clientCounter || senderCounter;
-  }
-
-  if (errors.length > 0) {
-    res.status(400).json({ ok: false, errors });
+  const baseCounter = typeof req.body.baseCounter === "number" ? req.body.baseCounter : null;
+  const result = applyTextEdits(note, edits, baseCounter);
+  if (!result.ok) {
+    res.status(result.status).json({
+      ok: false,
+      errors: result.errors,
+      conflicts: result.conflicts,
+      serverCounter: note.collab.serverCounter,
+    });
     return;
   }
 
-  note.collab = workingCollab;
-  note.markdown = markdown;
+  note.collab = result.collab;
+  note.markdown = result.markdown;
   note.updatedAt = nowIso();
   persistNote(note, false);
 
-  if (idListUpdates.length > 0) {
+  if (result.idListUpdates.length > 0) {
     broadcastEditorMutation(note, {
       type: "mutation",
       senderId: "__api__",
-      senderCounter,
+      senderCounter: result.senderCounter,
       serverCounter: note.collab.serverCounter,
       markdown: note.markdown,
-      idListUpdates,
+      idListUpdates: result.idListUpdates,
     });
   }
   broadcastNoteUpdate(note);
-  res.json({ ok: true, savedAt: note.updatedAt });
+  res.json({ ok: true, savedAt: note.updatedAt, serverCounter: note.collab.serverCounter });
 });
 
 app.post("/api/share/:shareId/render", (req, res) => {
