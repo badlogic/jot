@@ -14,6 +14,7 @@ import {
   type SavedCollabState,
   type ServerHelloMessage,
   type ServerMutationMessage,
+  type ServerCheckpointMessage,
   type ServerPresenceMessage,
   type ServerPresenceLeaveMessage,
   applyClientMutations,
@@ -385,7 +386,7 @@ app.post("/api/notes/:id/edit", requireOwnerApi, (req, res) => {
   if (Object.prototype.hasOwnProperty.call(req.body || {}, "title")) {
     note.title = normalizeTitle(String(req.body.title || note.title));
   }
-  persistNote(note, false);
+  schedulePersist(note);
 
   if (titleChanged) {
     broadcastEditorHello(note);
@@ -395,9 +396,9 @@ app.post("/api/notes/:id/edit", requireOwnerApi, (req, res) => {
       senderId: "__api__",
       senderCounter,
       serverCounter: note.collab.serverCounter,
-      markdown: note.markdown,
       idListUpdates,
     });
+    maybeBroadcastCheckpoint(note);
   }
   broadcastNoteUpdate(note);
 
@@ -779,7 +780,7 @@ app.post("/api/share/:shareId/edit", (req, res) => {
   note.collab = workingCollab;
   note.markdown = markdown;
   note.updatedAt = nowIso();
-  persistNote(note, false);
+  schedulePersist(note);
 
   if (idListUpdates.length > 0) {
     broadcastEditorMutation(note, {
@@ -787,9 +788,9 @@ app.post("/api/share/:shareId/edit", (req, res) => {
       senderId: "__api__",
       senderCounter,
       serverCounter: note.collab.serverCounter,
-      markdown: note.markdown,
       idListUpdates,
     });
+    maybeBroadcastCheckpoint(note);
   }
   broadcastNoteUpdate(note);
   res.json({ ok: true, savedAt: note.updatedAt });
@@ -1159,6 +1160,12 @@ function handleDisconnect(conn: ClientConn) {
   }
   if (conn.kind === "editor" || conn.kind === "public-editor") {
     broadcastPresenceLeave(conn);
+    // If this was the last collaborator on the note, flush any debounced write
+    // now so an idle note is never left with unsaved edits.
+    const stillCollaborating = clients.some((other) => isCollaborativeConn(other, conn.noteId));
+    if (!stillCollaborating) {
+      flushPersist(conn.noteId);
+    }
   }
 }
 
@@ -1204,7 +1211,6 @@ function handleEditorMessage(conn: ClientConn, data: string) {
       senderId: mutationMsg.clientId,
       senderCounter,
       serverCounter: note.collab.serverCounter,
-      markdown: note.markdown,
       idListUpdates: [],
     });
     return;
@@ -1226,7 +1232,6 @@ function handleEditorMessage(conn: ClientConn, data: string) {
       senderId: mutationMsg.clientId,
       senderCounter,
       serverCounter: note.collab.serverCounter,
-      markdown: note.markdown,
       idListUpdates: [],
     });
     return;
@@ -1235,25 +1240,31 @@ function handleEditorMessage(conn: ClientConn, data: string) {
   note.collab = result.state;
   note.markdown = result.markdown;
   note.updatedAt = nowIso();
-  persistNote(note, false);
+  schedulePersist(note);
 
   broadcastEditorMutation(note, {
     type: "mutation",
     senderId: mutationMsg.clientId,
     senderCounter,
     serverCounter: note.collab.serverCounter,
-    markdown: note.markdown,
     idListUpdates: result.idListUpdates,
   });
+  maybeBroadcastCheckpoint(note);
   broadcastNoteUpdate(note);
 }
 
-type AnyServerMessage = (ServerHelloMessage & { clientId?: string }) | ServerMutationMessage | ServerPresenceMessage | ServerPresenceLeaveMessage | { type: "updated"; noteId: string; shareId: string; updatedAt: string } | { type: "threads-updated"; noteId: string; shareId: string };
+type AnyServerMessage = (ServerHelloMessage & { clientId?: string }) | ServerMutationMessage | ServerCheckpointMessage | ServerPresenceMessage | ServerPresenceLeaveMessage | { type: "updated"; noteId: string; shareId: string; updatedAt: string } | { type: "threads-updated"; noteId: string; shareId: string };
+
+// Send an already-serialized payload. Broadcast helpers stringify once and
+// fan the same string out to every recipient, instead of re-stringifying per client.
+function sendRaw(ws: WebSocket, raw: string) {
+  if (ws.readyState === 1) {
+    ws.send(raw);
+  }
+}
 
 function sendServerMessage(ws: WebSocket, message: AnyServerMessage) {
-  if (ws.readyState === 1) {
-    ws.send(JSON.stringify(message));
-  }
+  sendRaw(ws, JSON.stringify(message));
 }
 
 function buildHelloMessage(note: NoteRecord): ServerHelloMessage {
@@ -1284,19 +1295,59 @@ function sendExistingPresence(target: ClientConn) {
 }
 
 function broadcastEditorHello(note: NoteRecord) {
-  const message = buildHelloMessage(note);
+  // clientId is assigned once at connect and echoed in the initial per-conn hello;
+  // a re-broadcast hello (title change / resync) doesn't need it (clients keep
+  // their existing clientId), so we can serialize once and send the same string.
+  const raw = JSON.stringify(buildHelloMessage(note));
   for (const conn of clients) {
     if (isCollaborativeConn(conn, note.id)) {
-      sendServerMessage(conn.ws, conn.clientId ? { ...message, clientId: conn.clientId } : message);
+      sendRaw(conn.ws, raw);
     }
   }
 }
 
 function broadcastEditorMutation(note: NoteRecord, message: ServerMutationMessage) {
+  const raw = JSON.stringify(message);
   for (const conn of clients) {
     if (isCollaborativeConn(conn, note.id)) {
-      sendServerMessage(conn.ws, message);
+      sendRaw(conn.ws, raw);
     }
+  }
+}
+
+// Periodic full-state snapshot — cheap drift-resync backstop now that per-mutation
+// broadcasts are delta-only. Throttled by maybeBroadcastCheckpoint.
+function broadcastCheckpoint(note: NoteRecord) {
+  const message: ServerCheckpointMessage = {
+    type: "checkpoint",
+    serverCounter: note.collab.serverCounter,
+    markdown: note.markdown,
+    idListState: saveCollabState(note.collab).idListState,
+  };
+  const raw = JSON.stringify(message);
+  for (const conn of clients) {
+    if (isCollaborativeConn(conn, note.id)) {
+      sendRaw(conn.ws, raw);
+    }
+  }
+}
+
+const CHECKPOINT_MAX_MUTATIONS = 50;
+const CHECKPOINT_MAX_MS = 2000;
+const checkpointState = new Map<string, { mutations: number; lastTime: number }>();
+
+function maybeBroadcastCheckpoint(note: NoteRecord) {
+  const now = Date.now();
+  let state = checkpointState.get(note.id);
+  if (!state) {
+    state = { mutations: 0, lastTime: now };
+    checkpointState.set(note.id, state);
+  }
+  state.mutations++;
+  if (state.mutations >= CHECKPOINT_MAX_MUTATIONS || now - state.lastTime >= CHECKPOINT_MAX_MS) {
+    state.mutations = 0;
+    state.lastTime = now;
+    broadcastCheckpoint(note);
   }
 }
 
@@ -1316,24 +1367,24 @@ function enforceShareAccessForConnections(note: NoteRecord) {
 }
 
 function broadcastNoteUpdate(note: NoteRecord) {
-  const message = {
+  const raw = JSON.stringify({
     type: "updated" as const,
     noteId: note.id,
     shareId: note.shareId,
     updatedAt: note.updatedAt,
-  };
+  });
   for (const conn of clients) {
     if (conn.kind === "public-viewer" && conn.shareId === note.shareId) {
-      sendServerMessage(conn.ws, message);
+      sendRaw(conn.ws, raw);
     }
   }
 }
 
 function broadcastThreadsUpdated(note: NoteRecord) {
-  const message = { type: "threads-updated" as const, noteId: note.id, shareId: note.shareId };
+  const raw = JSON.stringify({ type: "threads-updated" as const, noteId: note.id, shareId: note.shareId });
   for (const conn of clients) {
     if (conn.noteId === note.id) {
-      sendServerMessage(conn.ws, message);
+      sendRaw(conn.ws, raw);
     }
   }
 }
@@ -1346,10 +1397,11 @@ function broadcastPresence(sender: ClientConn, message: ClientPresenceMessage) {
     color: sender.color,
     selection: message.selection,
   };
+  const raw = JSON.stringify(outgoing);
   for (const conn of clients) {
     if (conn === sender) continue;
     if (isCollaborativeConn(conn, sender.noteId)) {
-      sendServerMessage(conn.ws, outgoing);
+      sendRaw(conn.ws, raw);
     }
   }
 }
@@ -1359,10 +1411,11 @@ function broadcastPresenceLeave(sender: ClientConn) {
     type: "presence-leave",
     clientId: sender.clientId,
   };
+  const raw = JSON.stringify(outgoing);
   for (const conn of clients) {
     if (conn === sender) continue;
     if (isCollaborativeConn(conn, sender.noteId)) {
-      sendServerMessage(conn.ws, outgoing);
+      sendRaw(conn.ws, raw);
     }
   }
 }
@@ -1371,6 +1424,22 @@ server.listen(port, () => {
   console.log(`jot listening on http://localhost:${port}`);
   console.log(`data: ${path.resolve(dataDir)}`);
 });
+
+// Flush any debounced writes before exiting so a stopping server loses nothing.
+let shuttingDown = false;
+function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  try {
+    flushAllPersist();
+  } finally {
+    server.close(() => process.exit(0));
+    // Don't hang on lingering sockets.
+    setTimeout(() => process.exit(0), 1000).unref();
+  }
+}
+process.on("SIGINT", shutdown);
+process.on("SIGTERM", shutdown);
 
 function ensureDirectories() {
   fs.mkdirSync(dataDir, { recursive: true });
@@ -1466,6 +1535,47 @@ function createNote() {
   notes.set(id, note);
   persistNote(note);
   return note;
+}
+
+// Per-note debounced persistence. The hot edit paths call schedulePersist
+// instead of writing on every keystroke; we flush every ~250ms (latency bound)
+// or every N mutations, whichever comes first. flushPersist is also forced on
+// last-client-disconnect and on process shutdown so an idle/stopping server
+// never loses queued edits. A crash inside the window can lose <250ms of edits.
+const PERSIST_DEBOUNCE_MS = 250;
+const PERSIST_MAX_MUTATIONS = 50;
+const pendingPersist = new Map<string, { timer: ReturnType<typeof setTimeout>; mutations: number }>();
+
+function schedulePersist(note: NoteRecord) {
+  let entry = pendingPersist.get(note.id);
+  if (!entry) {
+    // Fixed cadence: don't reset the timer on each edit, so continuous typing
+    // still flushes at most PERSIST_DEBOUNCE_MS after the first queued edit.
+    entry = { timer: setTimeout(() => flushPersist(note.id), PERSIST_DEBOUNCE_MS), mutations: 0 };
+    pendingPersist.set(note.id, entry);
+  }
+  entry.mutations++;
+  if (entry.mutations >= PERSIST_MAX_MUTATIONS) {
+    flushPersist(note.id);
+  }
+}
+
+function flushPersist(noteId: string) {
+  const entry = pendingPersist.get(noteId);
+  if (entry) {
+    clearTimeout(entry.timer);
+    pendingPersist.delete(noteId);
+  }
+  const note = notes.get(noteId);
+  if (note) {
+    persistNote(note, false);
+  }
+}
+
+function flushAllPersist() {
+  for (const noteId of [...pendingPersist.keys()]) {
+    flushPersist(noteId);
+  }
 }
 
 function persistNote(note: NoteRecord, broadcastUpdate = true) {

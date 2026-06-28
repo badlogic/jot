@@ -316,6 +316,26 @@ export function applyIdListUpdates(idList, updates) {
   return trackedIds.idList;
 }
 
+// Apply content-bearing server broadcast deltas to a { text, idList } state,
+// keeping text and idList in lockstep. This lets a client reconstruct the
+// document from deltas alone — the server no longer resends full markdown on
+// every mutation. Mirrors applyClientMutation's index math so both paths agree.
+export function applyServerMutation(state, updates) {
+  let text = state.text;
+  const trackedIds = new TrackedIdList(state.idList.clone(), false);
+  for (const update of updates) {
+    if (update.type === "insertAfter") {
+      trackedIds.insertAfter(update.before, update.id, update.count);
+      const insertIndex = update.before === null ? 0 : trackedIds.idList.indexOf(update.id);
+      text = text.slice(0, insertIndex) + (update.content || "") + text.slice(insertIndex);
+    } else if (update.type === "deleteRange") {
+      text = text.slice(0, update.startIndex) + text.slice(update.endIndex + 1);
+      trackedIds.deleteRange(update.startIndex, update.endIndex);
+    }
+  }
+  return { text, idList: trackedIds.idList };
+}
+
 export function selectionToIds(idList, start, end, direction = "forward") {
   if (start === end) {
     return {

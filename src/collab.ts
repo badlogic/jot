@@ -36,6 +36,9 @@ export type IdListUpdate =
       before: ElementId | null;
       id: ElementId;
       count: number;
+      // The inserted characters, so broadcast deltas are content-bearing and
+      // clients can reconstruct text without the server resending the whole doc.
+      content: string;
     }
   | {
       type: "deleteRange";
@@ -59,8 +62,17 @@ export type ServerMutationMessage = {
   senderId: string;
   senderCounter: number;
   serverCounter: number;
-  markdown: string;
   idListUpdates: IdListUpdate[];
+};
+
+// Periodic full-state snapshot. Per-mutation broadcasts are now delta-only
+// (no full markdown); this is the cheap drift-resync backstop, sent every
+// ~2s / K mutations. Clients apply it like a `hello` (replace server text + idList).
+export type ServerCheckpointMessage = {
+  type: "checkpoint";
+  serverCounter: number;
+  markdown: string;
+  idListState: SavedIdList;
 };
 
 export type PresenceSelection =
@@ -125,10 +137,10 @@ export class TrackedIdList {
     return updates;
   }
 
-  insertAfter(before: ElementId | null, newId: ElementId, count = 1) {
+  insertAfter(before: ElementId | null, newId: ElementId, count = 1, content = "") {
     this._idList = this._idList.insertAfter(before, newId, count);
     if (this.trackChanges) {
-      this.updates.push({ type: "insertAfter", before, id: newId, count });
+      this.updates.push({ type: "insertAfter", before, id: newId, count, content });
     }
   }
 
@@ -282,7 +294,7 @@ function applyInsertMutation(
     return;
   }
 
-  trackedIds.insertAfter(before, id, content.length);
+  trackedIds.insertAfter(before, id, content.length, content);
   for (let offset = 0; offset < content.length; offset++) {
     chars.set(
       charKey({ bunchId: id.bunchId, counter: id.counter + offset }),

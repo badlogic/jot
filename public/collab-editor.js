@@ -1,7 +1,7 @@
 import {
   SimpleIdList,
   applyClientMutation,
-  applyIdListUpdates,
+  applyServerMutation,
   selectionFromIds,
   selectionToIds,
 } from "./collab-shared.js";
@@ -304,7 +304,9 @@ export function createCollabEditor(textarea, opts) {
   function receiveMutation(msg) {
     if (!initialized) return;
     const selIds = selectionToIds(currentState.idList, textarea.selectionStart, textarea.selectionEnd, textarea.selectionDirection || "none");
-    serverState = { text: msg.markdown || "", idList: applyIdListUpdates(serverState.idList, msg.idListUpdates || []) };
+    // Broadcast deltas are content-bearing: apply them to local text + idList
+    // instead of reading a full document from the message.
+    serverState = applyServerMutation(serverState, msg.idListUpdates || []);
     if (msg.senderId === clientId) {
       const idx = pendingMutations.findIndex((m) => m.clientCounter === msg.senderCounter);
       if (idx !== -1) pendingMutations = pendingMutations.slice(idx + 1);
@@ -312,6 +314,16 @@ export function createCollabEditor(textarea, opts) {
     currentState = replayPending(serverState, pendingMutations);
     render(selectionFromIds(selIds, currentState.idList));
     throttledPresence();
+  }
+
+  function receiveCheckpoint(msg) {
+    if (!initialized) return;
+    // Periodic authoritative full-state snapshot — resync serverState to correct
+    // any drift, then replay our still-pending local mutations on top.
+    const selIds = selectionToIds(currentState.idList, textarea.selectionStart, textarea.selectionEnd, textarea.selectionDirection || "none");
+    serverState = { text: msg.markdown || "", idList: SimpleIdList.load(msg.idListState || []) };
+    currentState = replayPending(serverState, pendingMutations);
+    render(selectionFromIds(selIds, currentState.idList));
   }
 
   function receivePresence(msg) {
@@ -428,6 +440,7 @@ export function createCollabEditor(textarea, opts) {
       let msg; try { msg = JSON.parse(event.data); } catch { return; }
       if (msg.type === "hello") receiveHello(msg);
       else if (msg.type === "mutation") receiveMutation(msg);
+      else if (msg.type === "checkpoint") receiveCheckpoint(msg);
       else if (msg.type === "presence") receivePresence(msg);
       else if (msg.type === "presence-leave") receivePresenceLeave(msg);
       else if (msg.type === "threads-updated") onThreadsUpdated?.();
