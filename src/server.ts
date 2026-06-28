@@ -386,7 +386,7 @@ app.post("/api/notes/:id/edit", requireOwnerApi, (req, res) => {
   if (Object.prototype.hasOwnProperty.call(req.body || {}, "title")) {
     note.title = normalizeTitle(String(req.body.title || note.title));
   }
-  persistNote(note, false);
+  schedulePersist(note);
 
   if (titleChanged) {
     broadcastEditorHello(note);
@@ -780,7 +780,7 @@ app.post("/api/share/:shareId/edit", (req, res) => {
   note.collab = workingCollab;
   note.markdown = markdown;
   note.updatedAt = nowIso();
-  persistNote(note, false);
+  schedulePersist(note);
 
   if (idListUpdates.length > 0) {
     broadcastEditorMutation(note, {
@@ -1160,6 +1160,12 @@ function handleDisconnect(conn: ClientConn) {
   }
   if (conn.kind === "editor" || conn.kind === "public-editor") {
     broadcastPresenceLeave(conn);
+    // If this was the last collaborator on the note, flush any debounced write
+    // now so an idle note is never left with unsaved edits.
+    const stillCollaborating = clients.some((other) => isCollaborativeConn(other, conn.noteId));
+    if (!stillCollaborating) {
+      flushPersist(conn.noteId);
+    }
   }
 }
 
@@ -1234,7 +1240,7 @@ function handleEditorMessage(conn: ClientConn, data: string) {
   note.collab = result.state;
   note.markdown = result.markdown;
   note.updatedAt = nowIso();
-  persistNote(note, false);
+  schedulePersist(note);
 
   broadcastEditorMutation(note, {
     type: "mutation",
@@ -1419,6 +1425,22 @@ server.listen(port, () => {
   console.log(`data: ${path.resolve(dataDir)}`);
 });
 
+// Flush any debounced writes before exiting so a stopping server loses nothing.
+let shuttingDown = false;
+function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  try {
+    flushAllPersist();
+  } finally {
+    server.close(() => process.exit(0));
+    // Don't hang on lingering sockets.
+    setTimeout(() => process.exit(0), 1000).unref();
+  }
+}
+process.on("SIGINT", shutdown);
+process.on("SIGTERM", shutdown);
+
 function ensureDirectories() {
   fs.mkdirSync(dataDir, { recursive: true });
   fs.mkdirSync(notesDir, { recursive: true });
@@ -1513,6 +1535,47 @@ function createNote() {
   notes.set(id, note);
   persistNote(note);
   return note;
+}
+
+// Per-note debounced persistence. The hot edit paths call schedulePersist
+// instead of writing on every keystroke; we flush every ~250ms (latency bound)
+// or every N mutations, whichever comes first. flushPersist is also forced on
+// last-client-disconnect and on process shutdown so an idle/stopping server
+// never loses queued edits. A crash inside the window can lose <250ms of edits.
+const PERSIST_DEBOUNCE_MS = 250;
+const PERSIST_MAX_MUTATIONS = 50;
+const pendingPersist = new Map<string, { timer: ReturnType<typeof setTimeout>; mutations: number }>();
+
+function schedulePersist(note: NoteRecord) {
+  let entry = pendingPersist.get(note.id);
+  if (!entry) {
+    // Fixed cadence: don't reset the timer on each edit, so continuous typing
+    // still flushes at most PERSIST_DEBOUNCE_MS after the first queued edit.
+    entry = { timer: setTimeout(() => flushPersist(note.id), PERSIST_DEBOUNCE_MS), mutations: 0 };
+    pendingPersist.set(note.id, entry);
+  }
+  entry.mutations++;
+  if (entry.mutations >= PERSIST_MAX_MUTATIONS) {
+    flushPersist(note.id);
+  }
+}
+
+function flushPersist(noteId: string) {
+  const entry = pendingPersist.get(noteId);
+  if (entry) {
+    clearTimeout(entry.timer);
+    pendingPersist.delete(noteId);
+  }
+  const note = notes.get(noteId);
+  if (note) {
+    persistNote(note, false);
+  }
+}
+
+function flushAllPersist() {
+  for (const noteId of [...pendingPersist.keys()]) {
+    flushPersist(noteId);
+  }
 }
 
 function persistNote(note: NoteRecord, broadcastUpdate = true) {
