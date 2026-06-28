@@ -13,7 +13,8 @@
   "scripts": {
     "dev": "tsx watch src/server.ts",
     "build": "tsc",
-    "start": "node dist/server.js"
+    "start": "node dist/server.js",
+    "test:concurrency": "node test/concurrency.mjs"
   },
   "dependencies": {
     "articulated": "^1.3.1",
