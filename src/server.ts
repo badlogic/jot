@@ -1249,10 +1249,16 @@ function handleEditorMessage(conn: ClientConn, data: string) {
 
 type AnyServerMessage = (ServerHelloMessage & { clientId?: string }) | ServerMutationMessage | ServerCheckpointMessage | ServerPresenceMessage | ServerPresenceLeaveMessage | { type: "updated"; noteId: string; shareId: string; updatedAt: string } | { type: "threads-updated"; noteId: string; shareId: string };
 
-function sendServerMessage(ws: WebSocket, message: AnyServerMessage) {
+// Send an already-serialized payload. Broadcast helpers stringify once and
+// fan the same string out to every recipient, instead of re-stringifying per client.
+function sendRaw(ws: WebSocket, raw: string) {
   if (ws.readyState === 1) {
-    ws.send(JSON.stringify(message));
+    ws.send(raw);
   }
+}
+
+function sendServerMessage(ws: WebSocket, message: AnyServerMessage) {
+  sendRaw(ws, JSON.stringify(message));
 }
 
 function buildHelloMessage(note: NoteRecord): ServerHelloMessage {
@@ -1283,18 +1289,22 @@ function sendExistingPresence(target: ClientConn) {
 }
 
 function broadcastEditorHello(note: NoteRecord) {
-  const message = buildHelloMessage(note);
+  // clientId is assigned once at connect and echoed in the initial per-conn hello;
+  // a re-broadcast hello (title change / resync) doesn't need it (clients keep
+  // their existing clientId), so we can serialize once and send the same string.
+  const raw = JSON.stringify(buildHelloMessage(note));
   for (const conn of clients) {
     if (isCollaborativeConn(conn, note.id)) {
-      sendServerMessage(conn.ws, conn.clientId ? { ...message, clientId: conn.clientId } : message);
+      sendRaw(conn.ws, raw);
     }
   }
 }
 
 function broadcastEditorMutation(note: NoteRecord, message: ServerMutationMessage) {
+  const raw = JSON.stringify(message);
   for (const conn of clients) {
     if (isCollaborativeConn(conn, note.id)) {
-      sendServerMessage(conn.ws, message);
+      sendRaw(conn.ws, raw);
     }
   }
 }
@@ -1308,9 +1318,10 @@ function broadcastCheckpoint(note: NoteRecord) {
     markdown: note.markdown,
     idListState: saveCollabState(note.collab).idListState,
   };
+  const raw = JSON.stringify(message);
   for (const conn of clients) {
     if (isCollaborativeConn(conn, note.id)) {
-      sendServerMessage(conn.ws, message);
+      sendRaw(conn.ws, raw);
     }
   }
 }
@@ -1350,24 +1361,24 @@ function enforceShareAccessForConnections(note: NoteRecord) {
 }
 
 function broadcastNoteUpdate(note: NoteRecord) {
-  const message = {
+  const raw = JSON.stringify({
     type: "updated" as const,
     noteId: note.id,
     shareId: note.shareId,
     updatedAt: note.updatedAt,
-  };
+  });
   for (const conn of clients) {
     if (conn.kind === "public-viewer" && conn.shareId === note.shareId) {
-      sendServerMessage(conn.ws, message);
+      sendRaw(conn.ws, raw);
     }
   }
 }
 
 function broadcastThreadsUpdated(note: NoteRecord) {
-  const message = { type: "threads-updated" as const, noteId: note.id, shareId: note.shareId };
+  const raw = JSON.stringify({ type: "threads-updated" as const, noteId: note.id, shareId: note.shareId });
   for (const conn of clients) {
     if (conn.noteId === note.id) {
-      sendServerMessage(conn.ws, message);
+      sendRaw(conn.ws, raw);
     }
   }
 }
@@ -1380,10 +1391,11 @@ function broadcastPresence(sender: ClientConn, message: ClientPresenceMessage) {
     color: sender.color,
     selection: message.selection,
   };
+  const raw = JSON.stringify(outgoing);
   for (const conn of clients) {
     if (conn === sender) continue;
     if (isCollaborativeConn(conn, sender.noteId)) {
-      sendServerMessage(conn.ws, outgoing);
+      sendRaw(conn.ws, raw);
     }
   }
 }
@@ -1393,10 +1405,11 @@ function broadcastPresenceLeave(sender: ClientConn) {
     type: "presence-leave",
     clientId: sender.clientId,
   };
+  const raw = JSON.stringify(outgoing);
   for (const conn of clients) {
     if (conn === sender) continue;
     if (isCollaborativeConn(conn, sender.noteId)) {
-      sendServerMessage(conn.ws, outgoing);
+      sendRaw(conn.ws, raw);
     }
   }
 }
